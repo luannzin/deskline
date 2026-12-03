@@ -108,6 +108,10 @@ const LINES: &[(&str, &str)] = &[
     ("You have control", "Você tem o controle"),
     ("Privacy", "Privacidade"),
     ("Blank their screen and lock their own mouse and keyboard", "Apaga a tela da pessoa e trava o mouse e o teclado dela"),
+    (
+        "The link dropped, so Privacy went off: their screen shows again.",
+        "A conexão caiu e a Privacidade desligou: a tela da pessoa aparece de novo.",
+    ),
     ("Screen", "Tela"),
     ("Picture", "Imagem"),
     ("Balanced", "Equilibrada"),
@@ -169,6 +173,10 @@ const LINES: &[(&str, &str)] = &[
     ("Only accept if you know who this is.", "Só aceite se você souber quem é."),
     ("Let them control (mouse, keyboard, clipboard, files)", "Deixar controlar (mouse, teclado, área de transferência, arquivos)"),
     ("Always allow them, even when I'm away", "Sempre permitir, mesmo quando eu não estiver aqui"),
+    (
+        "Only with control: whoever is always allowed gets in with control.",
+        "Só com controle: quem é sempre permitido entra controlando.",
+    ),
     ("Accept", "Aceitar"),
     ("Decline", "Recusar"),
     ("Control request", "Pedido de controle"),
