@@ -558,6 +558,12 @@ impl Host {
                         let (list, current) = (s.monitors(), s.current());
                         drop(s);
                         key.notify_one();
+                        // Everyone watching shares the capture: their pictures switched too. Just
+                        // the list: `Cmd::Screens` would take control from a viewer whose input
+                        // waits on the system's sharing dialog.
+                        for (_, l) in self.sessions.lock().unwrap().iter().filter(|(other, _)| **other != id) {
+                            let _ = l.tx.send(Cmd::Tell(Tell::Monitors { list: list.clone(), current }));
+                        }
                         send_msg(send, &Tell::Monitors { list, current }).await?;
                     }
                     Some(Ask::Clip(text)) if *control => {
