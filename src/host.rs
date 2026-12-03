@@ -865,7 +865,7 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::Input;
+    use crate::desktop::{Input, SHIFT};
     use crate::desktop::imp::INJECTED;
     use crate::viewer::{self, Options, ViewEvent};
 
@@ -904,6 +904,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn two_peers_decline_accept_control_password_trust_stop() {
+        let _one_at_a_time = INPUT.lock().await;
         let dir = std::env::temp_dir().join(format!("deskline-test-{}", std::process::id()));
         let (home_a, home_b) = (dir.join("a"), dir.join("b"));
         let (a, b) = (net::start(&home_a, None).await.unwrap(), net::start(&home_b, None).await.unwrap());
@@ -1042,5 +1043,144 @@ mod tests {
         let log = std::fs::read_to_string(home_a.join("sessions.log")).unwrap();
         assert!(log.contains("refused: Wrong password.") && log.contains("connected (trusted) with control"), "{log}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The tests that inject input (`INJECTED` is one for all) run one at a time.
+    static INPUT: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    /// A host on real endpoints with the fake screen and a window that's always there; its
+    /// viewers' events come in one channel.
+    struct Rig {
+        dir: PathBuf,
+        a: Endpoint,
+        host: mpsc::UnboundedReceiver<HostEvent>,
+        cmd: mpsc::UnboundedSender<HostCmd>,
+        viewer: mpsc::UnboundedReceiver<(u64, ViewEvent)>,
+        /// Other views' events that came while waiting on one: their connections race.
+        later: Vec<(u64, ViewEvent)>,
+        out: viewer::Out,
+        _present: watch::Sender<bool>,
+    }
+
+    impl Rig {
+        async fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("deskline-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let home = dir.join("a");
+            let a = net::start(&home, None).await.unwrap();
+            let (events, host) = mpsc::unbounded_channel();
+            let (cmd, cmds) = mpsc::unbounded_channel();
+            let (_present, present) = watch::channel(true);
+            start(a.clone(), home.clone(), Store::open(&home), "host".into(), UiLink { events, cmds, present, summon: None });
+            let (view_tx, viewer) = mpsc::unbounded_channel();
+            Self { dir, a, host, cmd, viewer, later: Vec::new(), out: viewer::Out::new(view_tx, None), _present }
+        }
+
+        /// Another computer to view from.
+        async fn computer(&self, name: &str) -> Endpoint {
+            net::start(&self.dir.join(name), None).await.unwrap()
+        }
+
+        /// Accept the next request; the session's id.
+        async fn let_in(&mut self, control: bool, trust: bool) -> u64 {
+            let HostEvent::Request { req, .. } = next_host(&mut self.host, "request", |e| matches!(e, HostEvent::Request { .. })).await else { unreachable!() };
+            self.cmd.send(HostCmd::Answer { req, yes: true, control, trust }).unwrap();
+            let HostEvent::Sharing { id, .. } = next_host(&mut self.host, "sharing", |e| matches!(e, HostEvent::Sharing { .. })).await else { unreachable!() };
+            id
+        }
+
+        /// The next event of view `id` that `want`s. Its others are passed over; other views'
+        /// are kept for when they're waited on.
+        async fn next(&mut self, id: u64, what: &str, want: impl Fn(&ViewEvent) -> bool) -> ViewEvent {
+            if let Some(at) = self.later.iter().position(|(i, e)| *i == id && want(e)) {
+                let (_, e) = self.later.remove(at);
+                // Its events before this one were passed over; the ones after still count.
+                let mut n = 0;
+                self.later.retain(|(i, _)| {
+                    n += 1;
+                    *i != id || n > at
+                });
+                return e;
+            }
+            self.later.retain(|(i, _)| *i != id);
+            timeout(Duration::from_secs(30), async {
+                loop {
+                    let (i, e) = self.viewer.recv().await.expect("events closed");
+                    if i != id {
+                        self.later.push((i, e));
+                    } else if want(&e) {
+                        return e;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never got {what}"))
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// "Always allow them" goes with control: someone let in to watch only is asked about again
+    /// next time, not let in with control.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn two_peers_always_allowed_only_with_control() {
+        let mut r = Rig::new("trust").await;
+        let b = r.computer("b").await;
+        let v = viewer::view(b.clone(), r.a.id(), opts(None, false), r.out.clone());
+        r.let_in(false, true).await;
+        r.next(v.id, "watching", |e| matches!(e, ViewEvent::Viewing { control: false, .. })).await;
+        drop(v);
+        next_host(&mut r.host, "ended", |e| matches!(e, HostEvent::ShareEnded { .. })).await;
+        let _v = viewer::view(b, r.a.id(), opts(None, false), r.out.clone());
+        next_host(&mut r.host, "asked again", |e| matches!(e, HostEvent::Request { .. })).await;
+    }
+
+    /// Viewers share one capture. One switching screens switches the others' pictures too, so
+    /// they hear of it. A viewer that only watched leaves alone a key the one in control holds;
+    /// the one in control leaving lets go of it, though the capture stays open for a third.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn two_peers_viewers_switch_screens_and_leave_while_one_holds_a_key() {
+        let _one_at_a_time = INPUT.lock().await;
+        let mut r = Rig::new("viewers").await;
+        let (b, c, d) = (r.computer("b").await, r.computer("c").await, r.computer("d").await);
+        let one = viewer::view(b, r.a.id(), opts(None, false), r.out.clone());
+        let one_id = r.let_in(true, false).await;
+        r.next(one.id, "one in", |e| matches!(e, ViewEvent::Monitors { current: 0, .. })).await;
+        let two = viewer::view(c, r.a.id(), opts(None, false), r.out.clone());
+        let two_id = r.let_in(false, false).await;
+        r.next(two.id, "two in", |e| matches!(e, ViewEvent::Monitors { current: 0, .. })).await;
+        let three = viewer::view(d, r.a.id(), opts(None, false), r.out.clone());
+        r.let_in(false, false).await;
+        r.next(three.id, "three in", |e| matches!(e, ViewEvent::Monitors { current: 0, .. })).await;
+
+        two.send(Ask::Monitor(1));
+        r.next(two.id, "two on screen 2", |e| matches!(e, ViewEvent::Monitors { current: 1, .. })).await;
+        r.next(one.id, "one told of screen 2", |e| matches!(e, ViewEvent::Monitors { current: 1, .. })).await;
+        r.next(three.id, "three told of screen 2", |e| matches!(e, ViewEvent::Monitors { current: 1, .. })).await;
+
+        INJECTED.lock().unwrap().clear();
+        let shift = |down| Input::Key { code: SHIFT, down };
+        one.send(Ask::Input(shift(true)));
+        timeout(Duration::from_secs(5), async {
+            while !INJECTED.lock().unwrap().contains(&shift(true)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the key never got there");
+        drop(two);
+        next_host(&mut r.host, "two gone", |e| matches!(e, HostEvent::ShareEnded { id, .. } if *id == two_id)).await;
+        assert!(!INJECTED.lock().unwrap().contains(&shift(false)), "a viewer that only watched let go of Shift");
+        drop(one);
+        next_host(&mut r.host, "one gone", |e| matches!(e, HostEvent::ShareEnded { id, .. } if *id == one_id)).await;
+        let injected = INJECTED.lock().unwrap().clone();
+        assert!(injected.contains(&shift(false)), "Shift left down: {injected:?}");
+        drop(three);
     }
 }

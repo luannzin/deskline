@@ -651,3 +651,100 @@ async fn copy_here(conn: Connection, paths: Vec<String>, total: u64, acks: mpsc:
     };
     r.end(got.await)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Events until one that `until` takes, keeping Privacy the way the window would.
+    async fn until(events: &mut mpsc::UnboundedReceiver<(u64, ViewEvent)>, privacy: &mut bool, what: &str, until: impl Fn(&ViewEvent) -> bool) {
+        let wait = async {
+            loop {
+                let (_, e) = events.recv().await.expect("events closed");
+                if let ViewEvent::Privacy(on) = e {
+                    *privacy = on;
+                }
+                if until(&e) {
+                    return;
+                }
+            }
+        };
+        timeout(Duration::from_secs(30), wait).await.unwrap_or_else(|_| panic!("never got {what}"));
+    }
+
+    /// A link that drops mid-session: back in, the viewer asks for the sound and picture the
+    /// toolbar shows now, and says Privacy is off, as it is in the new session over there. A
+    /// stand-in host lets it in twice; the first time it says Privacy is on, then ends its side
+    /// of the control stream the way a dead link does, with no reason. Needs the internet, like
+    /// the other `two_peers` tests.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn two_peers_reconnect_asks_again_for_what_the_toolbar_shows() {
+        let dir = std::env::temp_dir().join(format!("deskline-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (host, me) = (net::start(&dir.join("a"), None).await.unwrap(), net::start(&dir.join("b"), None).await.unwrap());
+        let (asked, mut asks) = mpsc::unbounded_channel::<(bool, Ask)>();
+        let (said_hello, mut hellos) = mpsc::unbounded_channel::<bool>();
+        let drop_link = Arc::new(tokio::sync::Notify::new());
+        let (ep, go) = (host.clone(), drop_link.clone());
+        tokio::spawn(async move {
+            for resumed in [false, true] {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let hello: Hello = recv_msg(&mut recv).await.unwrap();
+                let _ = said_hello.send(hello.resume);
+                send_msg(&mut send, &Tell::Accepted { name: "host".into(), control: true }).await.unwrap();
+                conn.open_uni().await.unwrap().finish().unwrap();
+                let asked = asked.clone();
+                tokio::spawn(async move {
+                    while let Ok(a) = recv_msg::<Ask, _>(&mut recv).await {
+                        let _ = asked.send((resumed, a));
+                    }
+                });
+                if resumed {
+                    std::future::pending::<()>().await;
+                }
+                send_msg(&mut send, &Tell::Privacy(true)).await.unwrap();
+                go.notified().await;
+                send.finish().unwrap();
+                // Left open: closing it would give a reason, and a dead link gives none.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(conn);
+                });
+            }
+        });
+
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let opts = Options { name: "guest".into(), password: None, remember: false, sound: true, quality: Quality::default() };
+        let v = view(me, host.id(), opts, Out::new(tx, None));
+        let mut privacy = false;
+        until(&mut events, &mut privacy, "privacy on", |e| matches!(e, ViewEvent::Privacy(true))).await;
+        // Muted and Native from the toolbar.
+        v.send(Ask::Sound(false));
+        v.send(Ask::Quality(Quality::Gaming));
+        let first = timeout(Duration::from_secs(30), async {
+            while asks.recv().await.unwrap() != (false, Ask::Quality(Quality::Gaming)) {}
+        });
+        first.await.expect("the first session never heard the toolbar");
+        drop_link.notify_one();
+
+        until(&mut events, &mut privacy, "back in", |e| matches!(e, ViewEvent::Viewing { .. })).await;
+        let word = "The link dropped, so Privacy went off: their screen shows again.";
+        until(&mut events, &mut privacy, "a word about privacy", |e| matches!(e, ViewEvent::Note(t) if t == word)).await;
+        assert!(!privacy, "Privacy still shown on");
+        assert_eq!((hellos.recv().await, hellos.recv().await), (Some(false), Some(true)), "the second hello asks to resume");
+        let mut again = Vec::new();
+        let second = timeout(Duration::from_secs(30), async {
+            while again.len() < 2 {
+                if let (true, a) = asks.recv().await.unwrap() {
+                    again.push(a);
+                }
+            }
+        });
+        second.await.expect("asked for nothing after reconnecting");
+        assert_eq!(again, [Ask::Sound(false), Ask::Quality(Quality::Gaming)]);
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
