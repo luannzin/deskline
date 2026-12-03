@@ -1345,7 +1345,10 @@ impl App {
                 ui.label(look::prose(t("Only accept if you know who this is.")));
                 ui.add_space(16.0);
                 ui.checkbox(&mut r.control, t("Let them control (mouse, keyboard, clipboard, files)"));
-                ui.checkbox(&mut r.trust, t("Always allow them, even when I'm away"));
+                // Always allowed people get in with control (settings.rs), so it goes with control.
+                r.trust &= r.control;
+                ui.add_enabled(r.control, egui::Checkbox::new(&mut r.trust, t("Always allow them, even when I'm away")))
+                    .on_disabled_hover_text(t("Only with control: whoever is always allowed gets in with control."));
             });
             if let Some(yes) = answer {
                 let r = self.requests.remove(0);

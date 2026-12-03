@@ -169,6 +169,10 @@ const LINES: &[(&str, &str)] = &[
     ("Only accept if you know who this is.", "Só aceite se você souber quem é."),
     ("Let them control (mouse, keyboard, clipboard, files)", "Deixar controlar (mouse, teclado, área de transferência, arquivos)"),
     ("Always allow them, even when I'm away", "Sempre permitir, mesmo quando eu não estiver aqui"),
+    (
+        "Only with control: whoever is always allowed gets in with control.",
+        "Só com controle: quem é sempre permitido entra controlando.",
+    ),
     ("Accept", "Aceitar"),
     ("Decline", "Recusar"),
     ("Control request", "Pedido de controle"),

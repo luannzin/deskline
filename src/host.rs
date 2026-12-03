@@ -418,7 +418,9 @@ impl Host {
         }
         match answer {
             Some(a) if a.yes => {
-                if a.trust {
+                // Trusted means in with control, so never for someone given view only (a window
+                // from before the prompt tied the two could still ask for it).
+                if a.trust && a.control {
                     let _ = self.store.trust(&id, &name);
                     self.security();
                 }
