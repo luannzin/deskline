@@ -337,8 +337,19 @@ impl Host {
         let end = end.unwrap_or_else(|e| End::Lost(format!("Connection lost: {e}")));
 
         self.sessions.lock().unwrap().remove(&id);
-        if privacy {
-            let _ = screen.lock().await.privacy(false).await;
+        {
+            let mut s = screen.lock().await;
+            // What it held down goes up now: with other viewers on, the capture stays open, and
+            // only closing it would. A viewer that came back on a new connection (Replaced) lost
+            // its key-ups with the old link, so it's right for that too. One that only watched
+            // held nothing, so it leaves alone what another viewer holds; one with control lets
+            // go of that too, which beats a key stuck down.
+            if control {
+                s.release().await;
+            }
+            if privacy {
+                let _ = s.privacy(false).await;
+            }
         }
         self.refresh_fps(&screen).await;
         self.detach(screen).await;
