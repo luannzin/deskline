@@ -175,7 +175,7 @@ enum Outcome {
 async fn run(
     ep: Endpoint,
     peer: EndpointId,
-    opts: Options,
+    mut opts: Options,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     acks: mpsc::UnboundedSender<Cmd>,
     slot: Arc<Mutex<Option<ColorImage>>>,
@@ -185,8 +185,9 @@ async fn run(
     let mut resume = false;
     let mut lost: Option<Instant> = None;
     let mut delay = Duration::from_secs(1);
+    let mut privacy = false;
     loop {
-        match session(&ep, peer, &opts, resume, &mut rx, &acks, &slot, out, id).await {
+        match session(&ep, peer, &mut opts, resume, &mut privacy, &mut rx, &acks, &slot, out, id).await {
             Outcome::Done(why) => return (why, false),
             Outcome::Denied { why, password } => return (why, password),
             Outcome::Lost { why, got_in } => {
@@ -200,7 +201,7 @@ async fn run(
                 }
                 out.send(id, ViewEvent::Status("Connection lost. Reconnecting…".into()));
                 // Waiting also drains acks the old session left queued: they'd confuse the next.
-                if until_bye(&mut rx, tokio::time::sleep(delay)).await.is_none() {
+                if until_bye(&mut rx, &mut opts, tokio::time::sleep(delay)).await.is_none() {
                     return (String::new(), false);
                 }
                 delay = (delay * 2).min(Duration::from_secs(5));
@@ -210,16 +211,29 @@ async fn run(
     }
 }
 
-/// Run `f` unless the window hangs up first (None). Other commands meanwhile are dropped.
-async fn until_bye<F: Future>(rx: &mut mpsc::UnboundedReceiver<Cmd>, f: F) -> Option<F::Output> {
+/// Run `f` unless the window hangs up first (None). Other commands meanwhile are dropped, but
+/// the sound and picture asked for are kept for the session that follows.
+async fn until_bye<F: Future>(rx: &mut mpsc::UnboundedReceiver<Cmd>, opts: &mut Options, f: F) -> Option<F::Output> {
     tokio::pin!(f);
     loop {
         tokio::select! {
             r = &mut f => return Some(r),
-            c = rx.recv() => if matches!(c, None | Some(Cmd::Bye)) {
-                return None;
+            c = rx.recv() => match c {
+                None | Some(Cmd::Bye) => return None,
+                Some(Cmd::Ask(a)) => remember(opts, &a),
+                Some(_) => {}
             },
         }
+    }
+}
+
+/// What the toolbar last asked for, so a reconnect asks for it again: their side starts every
+/// session with sound on and the default picture.
+fn remember(opts: &mut Options, a: &Ask) {
+    match *a {
+        Ask::Sound(on) => opts.sound = on,
+        Ask::Quality(q) => opts.quality = q,
+        _ => {}
     }
 }
 
@@ -227,8 +241,9 @@ async fn until_bye<F: Future>(rx: &mut mpsc::UnboundedReceiver<Cmd>, f: F) -> Op
 async fn session(
     ep: &Endpoint,
     peer: EndpointId,
-    opts: &Options,
+    opts: &mut Options,
     resume: bool,
+    privacy: &mut bool,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     acks: &mpsc::UnboundedSender<Cmd>,
     slot: &Arc<Mutex<Option<ColorImage>>>,
@@ -239,7 +254,7 @@ async fn session(
     if !resume {
         out.send(id, ViewEvent::Status("Reaching their computer…".into()));
     }
-    let conn = match until_bye(rx, timeout(Duration::from_secs(20), ep.connect(peer, ALPN))).await {
+    let conn = match until_bye(rx, opts, timeout(Duration::from_secs(20), ep.connect(peer, ALPN))).await {
         None => return Outcome::Done(String::new()),
         Some(Err(_)) => return lost("Couldn't reach that computer. Is Deskline open there?".into()),
         Some(Ok(Err(e))) => return lost(connect_error(&e.to_string())),
@@ -258,7 +273,7 @@ async fn session(
     if !resume {
         out.send(id, ViewEvent::Status("Waiting for them to accept…".into()));
     }
-    let reply = match until_bye(rx, recv_msg::<Tell, _>(&mut recv)).await {
+    let reply = match until_bye(rx, opts, recv_msg::<Tell, _>(&mut recv)).await {
         None => {
             conn.close(0u8.into(), b"bye");
             return Outcome::Done(String::new());
@@ -269,6 +284,12 @@ async fn session(
     let mut control = match reply {
         Tell::Accepted { name, control } => {
             out.send(id, ViewEvent::Viewing { who: proto::clean(&name), control });
+            // Their side ended Privacy with the session that dropped (host.rs): say so rather
+            // than show it on.
+            if std::mem::take(privacy) {
+                out.send(id, ViewEvent::Privacy(false));
+                out.send(id, ViewEvent::Note("The link dropped, so Privacy went off: their screen shows again.".into()));
+            }
             control
         }
         Tell::Denied { why, password } => return Outcome::Denied { why, password },
@@ -309,6 +330,7 @@ async fn session(
         tokio::select! {
             c = rx.recv() => match c {
                 Some(Cmd::Ask(a)) => {
+                    remember(opts, &a);
                     if send_msg(&mut send, &a).await.is_err() {
                         break Outcome::Lost { why: "Connection lost.".into(), got_in: true };
                     }
@@ -408,7 +430,10 @@ async fn session(
                     }
                 }
                 Some(Tell::Chat(text)) => out.send(id, ViewEvent::Chat(proto::clean_chat(&text))),
-                Some(Tell::Privacy(on)) => out.send(id, ViewEvent::Privacy(on)),
+                Some(Tell::Privacy(on)) => {
+                    *privacy = on;
+                    out.send(id, ViewEvent::Privacy(on));
+                }
                 Some(Tell::Note(text)) => out.send(id, ViewEvent::Note(proto::clean_chat(&text))),
                 Some(_) => {}
                 None => {

@@ -108,6 +108,10 @@ const LINES: &[(&str, &str)] = &[
     ("You have control", "Você tem o controle"),
     ("Privacy", "Privacidade"),
     ("Blank their screen and lock their own mouse and keyboard", "Apaga a tela da pessoa e trava o mouse e o teclado dela"),
+    (
+        "The link dropped, so Privacy went off: their screen shows again.",
+        "A conexão caiu e a Privacidade desligou: a tela da pessoa aparece de novo.",
+    ),
     ("Screen", "Tela"),
     ("Picture", "Imagem"),
     ("Balanced", "Equilibrada"),
